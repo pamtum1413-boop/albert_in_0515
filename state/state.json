@@ -1,6 +1,6 @@
 {
  "chat_id": "1943431200",
- "last_run": "2026-12-18 19:30",
+ "last_run": "2026-12-18 19:45",
  "coins": {
   "BTCUSDT": {
    "a_pos": null,
@@ -293,10 +293,15 @@
     [
      1797589844,
      37943.40180000048
+    ],
+    [
+     1797590734,
+     37983.717600000484
     ]
    ],
    "summary_day": "2026-12-17",
-   "c1_last_signal_day": "2026-12-05"
+   "c1_last_signal_day": "2026-12-05",
+   "orphan": false
   },
   "ETHUSDT": {
    "oi_history": [
@@ -587,12 +592,17 @@
     [
      1797589845,
      739095.3400000017
+    ],
+    [
+     1797590735,
+     739232.5500000018
     ]
    ],
    "summary_day": "2026-12-17",
    "a_last_bar": 1797584400,
    "a_pos": null,
-   "c1_last_signal_day": "2026-11-21"
+   "c1_last_signal_day": "2026-11-21",
+   "orphan": false
   },
   "SOLUSDT": {
    "oi_history": [
@@ -883,11 +893,16 @@
     [
      1797589847,
      4084877.300000016
+    ],
+    [
+     1797590737,
+     4094605.6000000164
     ]
    ],
    "summary_day": "2026-12-17",
    "a_last_bar": 1797584400,
-   "a_pos": null
+   "a_pos": null,
+   "orphan": false
   }
  },
  "trader_note": null,
