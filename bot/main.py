@@ -425,6 +425,7 @@ class Telegram:
 
 # ---------------------------------------------------------------- 하루 한도
 
+MIN_ORDER_USDT = 5.5  # 비트겟 최소 주문 금액 5 USDT + 여유
 FEE_ROUND_TRIP = 0.0012  # 시장가 진입+청산 수수료 (0.06% × 2)
 
 
@@ -602,8 +603,14 @@ class Trader:
         return next((r for r in rows if float(r.get("total", 0)) > 0), None)
 
     def _size(self, usdt, price):
+        """주문 수량. 거래소 최소 주문 금액(5 USDT)보다 작아지면 한 단계 올리되, 계획보다 1.5배 넘게 커지면 주문하지 않습니다."""
         q = 10 ** self.spec()["volume"]
-        return math.floor(usdt / price * q) / q
+        size = math.floor(usdt / price * q) / q
+        if size * price < MIN_ORDER_USDT:
+            size = math.ceil(MIN_ORDER_USDT / price * q) / q
+            if size * price > max(usdt * 1.5, MIN_ORDER_USDT * 1.5):
+                raise RuntimeError(f"계획한 {usdt:.2f} USDT가 거래소 최소 주문 금액({MIN_ORDER_USDT} USDT)에 비해 너무 작습니다")
+        return size
 
     def _px(self, x):
         return f"{x:.{self.spec()['price']}f}"
@@ -659,8 +666,8 @@ class Trader:
                 return "거래소에서 이미 정리됨"
             q = 10 ** self.spec()["volume"]
             size = math.floor(float(pos["total"]) * fraction * q) / q
-            if fraction < 1 and size < self.spec()["min"]:
-                return "절반 수량이 최소 수량보다 작아 그대로 둠"
+            if fraction < 1 and (size < self.spec()["min"] or size * float(pos.get("markPrice") or pos.get("openPriceAvg") or 0) < MIN_ORDER_USDT):
+                return "절반이 최소 주문 금액보다 작아 전부 그대로 두고 손절만 본전으로 옮김"
             if fraction >= 1:
                 size = float(pos["total"])
             self.request("POST", "/api/v2/mix/order/place-order", body=dict(
@@ -679,7 +686,7 @@ class Trader:
     def self_test(self):
         """주문 연결 테스트: 최소 수량으로 롱 진입(손절 포함) → 포지션 확인 → 바로 청산."""
         price = float(get_json("/api/v2/mix/market/ticker", dict(symbol=SYMBOL, productType=PRODUCT))[0]["lastPr"])
-        usdt = self.spec()["min"] * price * 1.05
+        usdt = max(self.spec()["min"] * price, MIN_ORDER_USDT) * 1.2
         steps = [self.open(1, usdt, price, price * 0.97)]
         if self.last_ok:
             time.sleep(2)
