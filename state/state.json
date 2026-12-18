@@ -1031,13 +1031,13 @@
   "entries": 0,
   "pnl": 0.0,
   "loss_notice": false,
-  "start_equity": 0.0
+  "start_equity": 100.0
  },
  "total_pnl": 0.7444493548635762,
  "trades": 3,
  "loss_streak": 1,
  "pos_pnl": 0.0,
  "wins": 1,
- "equity": 0.0,
- "halt": "계좌 잔고 0.00 USDT가 하한 80 USDT 아래"
+ "equity": 100.0,
+ "halt": null
 }
