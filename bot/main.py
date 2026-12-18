@@ -588,8 +588,14 @@ class Trader:
     def equity(self):
         """선물 계좌의 실제 평가 잔고(USDT)."""
         rows = self.request("GET", "/api/v2/mix/account/accounts", params=dict(productType=PRODUCT)) or []
-        row = next((r for r in rows if r.get("marginCoin") == "USDT"), None)
-        return float(row.get("accountEquity") or row.get("usdtEquity")) if row else None
+        row = next((r for r in rows if r.get("marginCoin") in ("USDT", "SUSDT")), None)
+        if not row:
+            print("잔고 응답에 USDT 칸이 없음:", [r.get("marginCoin") for r in rows])
+            return None
+        keys = ("accountEquity", "usdtEquity", "available", "crossedMaxAvailable", "isolatedMaxAvailable")
+        print("잔고 응답:", {k: row.get(k) for k in keys})  # 점검용 (금액만, 키 정보 없음)
+        vals = [float(row[k]) for k in ("accountEquity", "usdtEquity") if row.get(k) not in (None, "")]
+        return max(vals) if vals else None
 
     def position(self):
         rows = self.request("GET", "/api/v2/mix/position/single-position", params=self.base()) or []
@@ -1111,8 +1117,10 @@ def main():
         if not trader.on:
             tg.send("🧪 주문 연결 테스트: 자동 주문이 꺼져 있어 테스트하지 않았습니다. " + (trader.note or ""))
         else:
-            tg.send(f"🧪 {trader.label} 주문 연결 테스트 결과 (BTC 최소 수량 진입 → 바로 청산)\n" + "\n".join(
-                x for x in trader.self_test() if x))
+            result = f"🧪 {trader.label} 주문 연결 테스트 결과 (BTC 최소 수량 진입 → 바로 청산)\n" + "\n".join(
+                x for x in trader.self_test() if x)
+            print(result)  # Actions 기록에도 남깁니다.
+            tg.send(result)
         save_state(root)
         return
     failed = []
@@ -1186,12 +1194,18 @@ def guard_equity(cfg, root, tg, trader):
     except Exception as e:
         print("잔고 확인 실패:", e)
         return
-    if eq is None:
+    if eq is None or eq <= 0:
+        # 0 은 잘못 읽힌 값일 가능성이 커서 계좌 보호 판단에 쓰지 않습니다 (잔고가 정말 0이면 주문도 안 들어감).
+        print("잔고를 0 또는 알 수 없음으로 읽어 계좌 보호 점검을 건너뜀:", eq)
         return
     root["equity"] = eq
     d = day_stats(root)
-    d.setdefault("start_equity", eq)
+    if not d.get("start_equity"):
+        d["start_equity"] = eq
     floor = cfg.get("safety", {}).get("min_equity_usdt")
+    if floor and eq >= floor and str(root.get("halt") or "").startswith("계좌 잔고"):
+        root["halt"] = None  # 잔고가 하한 위로 돌아오면 계좌 보호 정지는 저절로 풀립니다.
+        tg.send(f"▶ 실제 잔고 {eq:.2f} USDT로 하한({floor} USDT) 위라 계좌 보호 정지를 풀었습니다.")
     if floor and eq < floor and not root.get("halt"):
         root["halt"] = f"계좌 잔고 {eq:.2f} USDT가 하한 {floor} USDT 아래"
         tg.send(f"🛑 계좌 보호: 실제 잔고 {eq:.2f} USDT가 하한({floor} USDT)보다 낮아 새 진입을 모두 멈췄습니다.\n"
