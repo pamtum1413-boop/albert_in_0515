@@ -1,6 +1,9 @@
-"""비트겟 USDT 선물 알림 봇 (BTC·ETH·SOL, 기본은 주문 없이 텔레그램 알림만).
+"""비트겟 USDT 선물 자동매매·알림 봇 v5 (BTC·ETH·SOL).
 
-GitHub Actions가 매시간 실행합니다. 규칙은 'BTC 선물 알림 전략 규칙표' 문서를 따릅니다.
+GitHub Actions가 15분마다 실행합니다 (cron-job.org가 깨움).
+v5 변경: 손실 금액 고정 방식(손절 거리가 멀면 포지션·레버리지를 줄임), SOL C1 켜기,
+실전 안전장치(실전 동의 스위치, 계좌 하한, 텔레그램 /정지·/재개·/청산·/상태), 주문 실패 시 기록 취소,
+주문 연결 테스트, 신호 놓침 방지(봉 마감 직후 재확인), OI 기록 30시간 보관. 규칙은 'BTC 선물 알림 전략 규칙표' 문서를 따릅니다.
 - 전략 C1: 20일 터틀 돌파 + 전날 일봉 MACD 확인 (BTC, ETH)
 - 전략 A: 4시간봉 추세 + 1시간봉 눌림목 + 과열 회피 (BTC, SOL)
 - 코인별로 켜는 전략은 config.json 의 coins 에서 정합니다 (알트코인 분석 결과).
@@ -302,21 +305,30 @@ def time_tag(ts):
 
 
 def sizing(cfg, entry, stop):
-    notional = cfg["account_usdt"] * cfg["margin_pct"] / 100 * cfg["leverage"]
+    """포지션 크기. risk_usdt 가 있으면 '손절 시 잃는 돈'을 그 금액으로 맞추고, 최대 크기(계좌×비중×레버리지)를 넘지 않습니다."""
+    cap = cfg["account_usdt"] * cfg["margin_pct"] / 100 * cfg["leverage"]
     dist = abs(entry - stop) / entry
+    risk = cfg.get("risk_usdt")
+    notional = min(cap, risk / dist) if risk else cap
     loss = notional * dist
     return notional, dist, loss
 
 
+def leverage_for(cfg, dist):
+    """손절 거리가 멀수록 레버리지를 낮춰 강제청산 가격이 손절가보다 훨씬 멀리 있게 합니다 (청산 거리 ≥ 손절 거리 × 약 1.6)."""
+    return max(1, min(cfg["leverage"], int(0.6 / dist)))
+
+
 def position_lines(cfg, entry, stop):
     notional, dist, loss = sizing(cfg, entry, stop)
-    margin = notional / cfg["leverage"]
+    lev = leverage_for(cfg, dist)
+    margin = notional / lev
     lines = [
-        f"포지션: {fmt(notional)} USDT (증거금 {fmt(margin)} USDT, {cfg['leverage']}배)",
+        f"포지션: {fmt(notional)} USDT (증거금 {fmt(margin)} USDT, {lev}배, 격리)",
         f"손절 시 손실: {loss:.2f} USDT (계좌의 {loss / cfg['account_usdt'] * 100:.1f}%)",
     ]
     if dist * 100 > cfg["stop_warn_pct"]:
-        lines.append(f"⚠ 손절 거리 {dist * 100:.1f}%: 계좌 2% 넘게 잃을 수 있는 자리입니다. 거래소에 손절 주문을 꼭 걸어 두세요.")
+        lines.append(f"⚠ 손절 거리 {dist * 100:.1f}%로 멀어서 포지션 크기와 레버리지를 줄였습니다 (잃는 돈은 그대로 {loss:.2f} USDT).")
     return lines
 
 
@@ -335,7 +347,7 @@ def load_state():
 
 class CoinState:
     """코인마다 따로 기억할 값(포지션, 마지막 봉 등)은 coins[코인]에, 나머지(하루 한도, 누적 성적)는 공용으로 둡니다."""
-    PER = ("c1_pos", "a_pos", "a_last_bar", "c1_last_signal_day", "oi_history", "summary_day")
+    PER = ("c1_pos", "a_pos", "a_last_bar", "c1_last_signal_day", "oi_history", "summary_day", "orphan")
 
     def __init__(self, root, symbol):
         self.root = root
@@ -433,6 +445,13 @@ def entry_block(cfg, state):
     """새로 진입하면 안 되는 이유를 돌려줍니다. 진입해도 되면 None."""
     lim = cfg["limits"]
     d = day_stats(state)
+    if state.get("halt"):
+        return f"정지 중 ({state.get('halt')}). 텔레그램에 /재개 를 보내면 다시 시작합니다"
+    if state.get("orphan"):
+        return "거래소에 봇이 모르는 포지션이 있어 이 코인은 새로 진입하지 않습니다 (거래소 앱에서 확인)"
+    eq, eq0 = state.get("equity"), d.get("start_equity")
+    if eq is not None and eq0 is not None and eq0 - eq >= lim["daily_loss_usdt"]:
+        return f"실제 잔고가 오늘 {eq0 - eq:.2f} USDT 줄어 하루 손실 한도(-{lim['daily_loss_usdt']} USDT) 도달, 내일 오전 9시까지 쉼"
     if time.time() < state.get("pause_until", 0):
         until = datetime.fromtimestamp(state["pause_until"], KST).strftime("%m/%d %H:%M")
         return f"연속 손절 {lim['pause_after_losses']}번으로 {until}까지 쉬는 중"
@@ -496,17 +515,23 @@ class Trader:
     def __init__(self, cfg):
         self.cfg = cfg
         self.mode = cfg.get("trade_mode", "off")
-        self.key = os.environ.get("BITGET_API_KEY", "").strip()
-        self.secret = os.environ.get("BITGET_API_SECRET", "").strip()
-        self.passphrase = os.environ.get("BITGET_PASSPHRASE", "").strip()
+        # 실전은 실전 전용 비밀값(BITGET_LIVE_*)만 씁니다. 모의투자 키가 실전에 쓰이는 일이 없도록 이름을 나눴습니다.
+        prefix = "BITGET_LIVE_" if self.mode == "live" else "BITGET_"
+        self.key = os.environ.get(prefix + "API_KEY", "").strip()
+        self.secret = os.environ.get(prefix + "API_SECRET", "").strip()
+        self.passphrase = os.environ.get(prefix + "PASSPHRASE", "").strip()
         self.ready = set()
         self.specs = {}
         self.note = None
+        self.last_ok = False
         if self.mode not in ("off", "demo", "live"):
             self.note = f"trade_mode 값 '{self.mode}'를 알 수 없어 주문을 끕니다."
             self.mode = "off"
+        if self.mode == "live" and cfg.get("live_ok") is not True:
+            self.note = "trade_mode 가 live 인데 live_ok 가 true 가 아니라 실전 주문을 끕니다 (알림만 보냅니다)."
+            self.mode = "off"
         if self.mode != "off" and not (self.key and self.secret and self.passphrase):
-            self.note = "비트겟 API 키 비밀값이 없어 자동 주문을 끕니다."
+            self.note = f"비트겟 API 키 비밀값({prefix}API_KEY 등)이 없어 자동 주문을 끕니다."
             self.mode = "off"
         self.label = {"demo": "모의투자", "live": "실전"}.get(self.mode)
 
@@ -555,9 +580,16 @@ class Trader:
         except Exception:
             pass  # 이미 단방향이거나 포지션이 있으면 바꿀 수 없음 (그대로 진행)
         self.request("POST", "/api/v2/mix/account/set-margin-mode", body=dict(self.base(), marginMode="isolated"))
-        self.request("POST", "/api/v2/mix/account/set-leverage",
-                     body=dict(self.base(), leverage=str(self.cfg["leverage"])))
         self.ready.add(SYMBOL)
+
+    def set_leverage(self, lev):
+        self.request("POST", "/api/v2/mix/account/set-leverage", body=dict(self.base(), leverage=str(lev)))
+
+    def equity(self):
+        """선물 계좌의 실제 평가 잔고(USDT)."""
+        rows = self.request("GET", "/api/v2/mix/account/accounts", params=dict(productType=PRODUCT)) or []
+        row = next((r for r in rows if r.get("marginCoin") == "USDT"), None)
+        return float(row.get("accountEquity") or row.get("usdtEquity")) if row else None
 
     def position(self):
         rows = self.request("GET", "/api/v2/mix/position/single-position", params=self.base()) or []
@@ -571,11 +603,13 @@ class Trader:
         return f"{x:.{self.spec()['price']}f}"
 
     def _try(self, what, fn):
+        self.last_ok = False
         if not self.on:
             return None
         try:
             self.setup()
             detail = fn()
+            self.last_ok = True
             return f"🤖 {self.label} 주문 완료: {what}" + (f" ({detail})" if detail else "")
         except Exception as e:
             return f"⚠ {self.label} 주문 실패: {what} → {e}\n거래소 앱에서 직접 확인해 주세요."
@@ -585,6 +619,8 @@ class Trader:
             pos = self.position()
             if pos and not add:
                 raise RuntimeError("거래소에 이미 포지션이 있어 새로 진입하지 않았습니다")
+            if not add:
+                self.set_leverage(leverage_for(self.cfg, abs(price - stop) / price))
             size = self._size(usdt, price)
             if size < self.spec()["min"]:
                 raise RuntimeError(f"주문 수량 {size} {COIN}가 최소 수량({self.spec()['min']})보다 작습니다")
@@ -626,6 +662,25 @@ class Trader:
                 orderType="market", reduceOnly="YES", clientOid=f"close{int(time.time() * 1000)}"))
             return f"{size} {COIN}"
         return self._try(f"{COIN} {side_word(side)} {'절반 ' if fraction < 1 else ''}청산", go)
+
+    def close_any(self):
+        """이 코인의 거래소 포지션을 방향과 상관없이 모두 시장가로 정리합니다 (/청산 명령)."""
+        pos = self.position() if self.on else None
+        if not pos:
+            return None
+        return self.close(1 if pos.get("holdSide") == "long" else -1)
+
+    def self_test(self):
+        """주문 연결 테스트: 최소 수량으로 롱 진입(손절 포함) → 포지션 확인 → 바로 청산."""
+        price = float(get_json("/api/v2/mix/market/ticker", dict(symbol=SYMBOL, productType=PRODUCT))[0]["lastPr"])
+        usdt = self.spec()["min"] * price * 1.05
+        steps = [self.open(1, usdt, price, price * 0.97)]
+        if self.last_ok:
+            time.sleep(2)
+            pos = self.position()
+            steps.append(f"포지션 확인: {'있음 ' + pos.get('total', '') + ' ' + COIN if pos else '없음 (이상)'}")
+            steps.append(self.close(1))
+        return steps
 
 
 def send_with_order(tg, text, order_note):
@@ -708,6 +763,10 @@ def run_c1(cfg, state, tg, days, h1, info, trader):
                               max_units=max_units)
         day_stats(state)["entries"] += 1
         order = trader.open(side, unit, entry, stop)
+        if trader.on and not trader.last_ok:  # 주문이 안 들어갔으면 포지션으로 기록하지 않습니다.
+            state["c1_pos"] = None
+            day_stats(state)["entries"] -= 1
+            blocked = "주문 실패로 이번 신호는 기록하지 않음"
     level = hi20 if side == 1 else lo20
     send_with_order(tg, "\n".join([
         *(blocked_header(blocked) if blocked else []),
@@ -720,7 +779,7 @@ def run_c1(cfg, state, tg, days, h1, info, trader):
         f"✔ 전날 일봉 MACD 히스토그램 {sfmt(hist[-1])} ({'양수' if side == 1 else '음수'}, 추세 힘 확인)",
         f"✔ 오늘 {'고가' if side == 1 else '저가'} {fmt(t_high if side == 1 else t_low)}가 20일 "
         f"{'최고가' if side == 1 else '최저가'} {fmt(level)}를 넘었고 현재가도 그 {'위' if side == 1 else '아래'}",
-        f"✔ 손절 거리 {dist * 100:.1f}% (8% 이하라 알림 대상)",
+        f"✔ 손절 거리 {dist * 100:.1f}% ({cfg['stop_skip_pct']}% 이하라 진입 대상)",
         f"• 손절 근거: 20일 평균 변동폭 N={fmt(n_atr)}의 2배 (2N)",
         f"• 펀딩비 {info['funding'] * 100:.4f}% · {oi_trend_tag(state, side, [x[4] for x in h1])}",
         *liq_lines(info.get("liq"), entry, short=True),
@@ -794,6 +853,7 @@ def run_a(cfg, state, tg, h1, h4, daily_direction, info, trader):
         if bar[0] <= last_done:
             continue
         o, hi, lo, c = bar[1:5]
+        had_pos, fired = bool(pos), False
         if pos:
             side, stop = pos["side"], pos["stop"]
             done = None
@@ -828,6 +888,9 @@ def run_a(cfg, state, tg, h1, h4, daily_direction, info, trader):
                 journal("A", done[0], side, done[1], pnl=pnl)
         elif cfg["strategies"].get("A_pullback") and cfg["coin"].get("A") and i == len(h1) - 1:
             side = a_signal(i, h1, ind, trend, info["funding"])
+            if trend and not side:  # 어떤 조건이 모자랐는지 실행 기록에 남깁니다 (신호 놓침 점검용).
+                marks = "".join("O" if ok else "x" for ok, _ in a_checks(i, h1, ind, trend, info["funding"]))
+                print(f"{SYMBOL} A 점검 {datetime.fromtimestamp(bar[0], KST):%m-%d %H시}봉 {side_word(trend)} {marks}")
             if side:
                 entry = info["price"]
                 sd = 1.5 * ind["atr"][i]
@@ -835,6 +898,7 @@ def run_a(cfg, state, tg, h1, h4, daily_direction, info, trader):
                 _, dist, _ = sizing(cfg, entry, stop)
                 if dist * 100 > cfg["stop_skip_pct"]:
                     journal("A", "건너뜀", side, entry, stop)
+                    fired = True
                 else:
                     tp1, tp2 = entry + side * 2 * sd, entry + side * 3 * sd
                     notional = sizing(cfg, entry, stop)[0]
@@ -846,6 +910,11 @@ def run_a(cfg, state, tg, h1, h4, daily_direction, info, trader):
                                    opened_bar=bar[0], usdt=notional)
                         day_stats(state)["entries"] += 1
                         order = trader.open(side, notional, entry, stop, tp2)
+                        if trader.on and not trader.last_ok:  # 주문이 안 들어갔으면 포지션으로 기록하지 않습니다.
+                            pos = None
+                            day_stats(state)["entries"] -= 1
+                            blocked = "주문 실패로 이번 신호는 기록하지 않음"
+                    fired = True
                     oi_tag = oi_trend_tag(state, side, closes)
                     send_with_order(tg, "\n".join([
                         *(blocked_header(blocked) if blocked else []),
@@ -868,6 +937,9 @@ def run_a(cfg, state, tg, h1, h4, daily_direction, info, trader):
                         limit_line(cfg, state),
                     ]), order)
                     journal("A", "참고용" if blocked else "진입", side, entry, stop, tp1, tp2, note=blocked or "")
+        # 봉이 막 마감된 직후(10분 안)에는 거래소 데이터가 덜 확정됐을 수 있어 다음 실행에서 한 번 더 봅니다.
+        if not had_pos and not fired and i == len(h1) - 1 and time.time() < bar[0] + HOUR + 600:
+            continue
         last_done = bar[0]
     state["a_last_bar"] = last_done
     state["a_pos"] = pos
@@ -942,7 +1014,7 @@ def daily_summary(cfg, state, tg, days, h4, info, force=False, show_ops=True):
         "[전략 C1 점검 · 20일 터틀]",
     ]
     if not cfg["coin"].get("C1"):
-        lines.append("이 코인은 전략 C1을 쓰지 않습니다 (손절 거리가 대부분 8%를 넘어 10배로는 위험).")
+        lines.append("이 코인은 전략 C1을 쓰지 않습니다.")
     elif direction:
         level = hi20 if direction == 1 else lo20
         macd_ok = (hist[-1] > 0) == (direction == 1)
@@ -953,7 +1025,8 @@ def daily_summary(cfg, state, tg, days, h4, info, force=False, show_ops=True):
             + ("" if macd_ok else " → 돌파가 나와도 알림을 보내지 않습니다"),
             f"… 20일 {'최고가' if direction == 1 else '최저가'} {fmt(level)}까지 {pct(level, price):+.1f}% 남음 (돌파 시 알림)",
             f"   예상 손절 거리 2N = {stop_pct:.1f}%"
-            + (" (8% 초과라 알림 안 함)" if stop_pct > 8 else " (5% 초과, 경고 대상)" if stop_pct > 5 else ""),
+            + (f" ({cfg['stop_skip_pct']}% 초과라 진입 안 함)" if stop_pct > cfg["stop_skip_pct"]
+               else " (멀어서 포지션·레버리지를 줄여 진입)" if stop_pct > cfg["stop_warn_pct"] else ""),
         ]
     else:
         lines.append(f"✘ 방향이 엇갈려 신호를 받지 않습니다. (20일 최고 {fmt(hi20)} / 최저 {fmt(lo20)})")
@@ -990,7 +1063,12 @@ def daily_summary(cfg, state, tg, days, h4, info, force=False, show_ops=True):
     trades, wins = state.get("trades", 0), state.get("wins", 0)
     lines.append(f"• 누적 성적: 거래 {trades}번, 이익 {wins}번, 손익 {state.get('total_pnl', 0.0):+.2f} USDT (수수료 포함 추정)")
     lines.append("• " + limit_line(cfg, state))
-    lines.append(f"• 자동 주문: {dict(off='꺼짐 (알림만)', demo='모의투자', live='실전').get(cfg.get('trade_mode', 'off'), '꺼짐')}")
+    lines.append(f"• 자동 주문: {dict(off='꺼짐 (알림만)', demo='모의투자', live='실전').get(cfg.get('trade_mode', 'off'), '꺼짐')}"
+                 + (" · live_ok 꺼짐이라 실제로는 알림만" if cfg.get("trade_mode") == "live" and cfg.get("live_ok") is not True else ""))
+    if state.get("equity") is not None:
+        lines.append(f"• 거래소 실제 잔고: {state['equity']:.2f} USDT (오늘 시작 {day_stats(state).get('start_equity', state['equity']):.2f})")
+    if state.get("halt"):
+        lines.append(f"• ⏸ 정지 중: {state['halt']} (/재개 로 다시 시작)")
     for sym, key in open_positions(state):
         pos = state.root["coins"][sym][key]
         lines.append(f"• 보유 중({sym.replace('USDT', '')} {key[:-4].upper()}): {side_word(pos['side'])}, 손절가 {fmt(pos['stop'])}")
@@ -1025,11 +1103,25 @@ def main():
         tg.send("⚠ " + trader.note)
     root["trader_note"] = trader.note
     coins = cfg.get("coins", DEFAULT_COINS)
+    close_all = handle_commands(cfg, root, tg, trader)
+    if trader.on:
+        guard_equity(cfg, root, tg, trader)
+    if os.environ.get("TEST_ORDER") == "1":
+        SYMBOL, COIN = "BTCUSDT", "BTC"
+        if not trader.on:
+            tg.send("🧪 주문 연결 테스트: 자동 주문이 꺼져 있어 테스트하지 않았습니다. " + (trader.note or ""))
+        else:
+            tg.send(f"🧪 {trader.label} 주문 연결 테스트 결과 (BTC 최소 수량 진입 → 바로 청산)\n" + "\n".join(
+                x for x in trader.self_test() if x))
+        save_state(root)
+        return
     failed = []
     for n, (symbol, coin_cfg) in enumerate(coins.items()):
         SYMBOL, COIN = symbol, symbol.replace("USDT", "")
         cfg["coin"] = coin_cfg
         try:
+            if close_all:
+                close_coin(CoinState(root, symbol), tg, trader)
             run_coin(cfg, CoinState(root, symbol), tg, trader, force, show_ops=n == len(coins) - 1)
         except Exception as e:  # 한 코인이 실패해도 다른 코인은 계속 검사합니다.
             print(f"{symbol} 오류:", e)
@@ -1041,7 +1133,103 @@ def main():
         sys.exit(1)
 
 
+HELP = ("명령어: /상태 (현재 상황), /정지 (새 진입 멈춤, 보유 포지션과 손절 주문은 그대로), "
+        "/재개 (다시 시작), /청산 (모든 포지션 즉시 정리 + 정지). 봇은 15분마다 깨므로 최대 15분 걸립니다. "
+        "급할 때는 비트겟 앱에서 직접 정리하세요.")
+
+
+def handle_commands(cfg, root, tg, trader):
+    """텔레그램으로 받은 명령을 처리합니다. /청산 이면 True."""
+    if not tg.token or not tg.chat_id:
+        return False
+    try:
+        ups = tg.call("getUpdates", {"offset": root.get("tg_offset", 0) + 1, "timeout": 0}).get("result", [])
+    except Exception as e:
+        print("텔레그램 명령 확인 실패:", e)
+        return False
+    close_all = False
+    for u in ups:
+        root["tg_offset"] = u["update_id"]
+        msg = u.get("message") or {}
+        if str(msg.get("chat", {}).get("id")) != str(tg.chat_id):
+            continue  # 내 대화방에서 온 명령만 받습니다.
+        cmd = (msg.get("text") or "").strip().lstrip("/").split("@")[0].split(" ")[0]
+        if cmd in ("정지", "stop"):
+            root["halt"] = "텔레그램 /정지 명령"
+            tg.send("⏸ 새 진입을 멈췄습니다. 보유 포지션과 거래소 손절 주문은 그대로 둡니다. 다시 시작하려면 /재개")
+        elif cmd in ("재개", "start", "resume"):
+            root["halt"] = None
+            tg.send("▶ 다시 시작합니다. 하루 한도와 연속 손절 규칙은 그대로 적용됩니다.")
+        elif cmd in ("청산", "closeall"):
+            close_all = True
+            root["halt"] = "텔레그램 /청산 명령"
+            tg.send("🛑 모든 포지션을 정리하고 새 진입을 멈춥니다. 다시 시작하려면 /재개")
+        elif cmd in ("상태", "status"):
+            held = ", ".join(f"{s.replace('USDT', '')} {k[:-4].upper()}" for s, k in open_positions(root)) or "없음"
+            tg.send("\n".join([
+                f"[상태] 자동 주문: {trader.label or '꺼짐 (알림만)'}" + (f" · ⏸ 정지 중 ({root['halt']})" if root.get("halt") else ""),
+                f"보유 포지션: {held}",
+                limit_line(cfg, root),
+                f"누적: 거래 {root.get('trades', 0)}번, 손익 {root.get('total_pnl', 0.0):+.2f} USDT (추정)"
+                + (f" · 실제 잔고 {root['equity']:.2f} USDT" if root.get("equity") is not None else ""),
+                HELP,
+            ]))
+        elif cmd in ("help", "도움", "명령"):
+            tg.send(HELP)
+    return close_all
+
+
+def guard_equity(cfg, root, tg, trader):
+    """실제 잔고를 읽어 하루 시작 잔고와 계좌 하한을 점검합니다."""
+    try:
+        eq = trader.equity()
+    except Exception as e:
+        print("잔고 확인 실패:", e)
+        return
+    if eq is None:
+        return
+    root["equity"] = eq
+    d = day_stats(root)
+    d.setdefault("start_equity", eq)
+    floor = cfg.get("safety", {}).get("min_equity_usdt")
+    if floor and eq < floor and not root.get("halt"):
+        root["halt"] = f"계좌 잔고 {eq:.2f} USDT가 하한 {floor} USDT 아래"
+        tg.send(f"🛑 계좌 보호: 실제 잔고 {eq:.2f} USDT가 하한({floor} USDT)보다 낮아 새 진입을 모두 멈췄습니다.\n"
+                "보유 포지션은 손절 주문이 걸린 채로 둡니다. 규칙을 함께 점검한 뒤, 다시 시작하려면 config.json 의 "
+                "min_equity_usdt 를 낮추고 /재개 를 보내세요.")
+
+
+def close_coin(state, tg, trader):
+    """/청산: 봇이 기록한 포지션과 거래소 포지션을 모두 정리합니다."""
+    for key in ("c1_pos", "a_pos"):
+        pos = state.get(key)
+        if pos:
+            state[key] = None
+            journal(key[:-4].upper(), "수동 청산", pos["side"], None, note="텔레그램 /청산")
+    note = trader.close_any()
+    tg.send(f"🛑 {COIN}: " + (note or ("거래소 포지션 없음" if trader.on else "알림 모드라 기록만 지웠습니다")))
+
+
+def check_orphan(state, tg, trader):
+    """거래소에 봇이 모르는 포지션이 있으면 알리고 그 코인은 진입을 막습니다."""
+    if not trader.on:
+        state["orphan"] = False
+        return
+    try:
+        ex = trader.position()
+    except Exception as e:
+        print("포지션 확인 실패:", e)
+        return
+    known = state.get("c1_pos") or state.get("a_pos")
+    orphan = bool(ex) and not known
+    if orphan and not state.get("orphan"):
+        tg.send(f"⚠ 거래소에 봇이 모르는 {COIN} 포지션이 있습니다 ({ex.get('holdSide')} {ex.get('total')}). "
+                f"직접 연 포지션이면 그대로 두셔도 되지만, 그동안 {COIN} 코인은 새로 진입하지 않습니다.")
+    state["orphan"] = orphan
+
+
 def run_coin(cfg, state, tg, trader, force, show_ops):
+    check_orphan(state, tg, trader)
     h1 = candles("1H", HOUR)
     h4 = candles("4H", 4 * HOUR)
     days = daily_candles()
@@ -1050,7 +1238,7 @@ def run_coin(cfg, state, tg, trader, force, show_ops):
 
     hist = state.get("oi_history", [])
     hist.append([int(time.time()), info["oi"]])
-    state["oi_history"] = hist[-72:]
+    state["oi_history"] = hist[-130:]  # 15분마다 실행 → 약 32시간 (24시간 변화 계산용)
 
     direction, _, _ = trend_dir([d[4] for d in days])
     daily_summary(cfg, state, tg, days, h4, info, force=force, show_ops=show_ops)
