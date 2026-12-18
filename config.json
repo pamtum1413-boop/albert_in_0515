@@ -2,8 +2,9 @@
   "account_usdt": 100,
   "margin_pct": 4,
   "leverage": 10,
+  "risk_usdt": 2,
   "stop_warn_pct": 5,
-  "stop_skip_pct": 8,
+  "stop_skip_pct": 15,
   "liquidity_switch_on": true,
   "strategies": {
     "C1_turtle_macd": true,
@@ -19,16 +20,20 @@
       "A": false
     },
     "SOLUSDT": {
-      "C1": false,
+      "C1": true,
       "A": true
     }
   },
   "limits": {
     "max_open_positions": 1,
     "max_entries_per_day": 2,
-    "daily_loss_usdt": 2,
+    "daily_loss_usdt": 4,
     "pause_after_losses": 3,
     "pause_hours": 24
   },
-  "trade_mode": "demo"
+  "safety": {
+    "min_equity_usdt": 80
+  },
+  "trade_mode": "demo",
+  "live_ok": false
 }
