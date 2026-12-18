@@ -396,10 +396,20 @@ class Telegram:
         self.state = state
 
     def call(self, method, params):
+        """네트워크가 잠깐 끊겨도 몇 번 다시 시도합니다."""
         data = urllib.parse.urlencode(params).encode()
-        req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/{method}", data=data)
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.load(r)
+        for attempt in range(4):
+            try:
+                req = urllib.request.Request(f"https://api.telegram.org/bot{self.token}/{method}", data=data)
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError:
+                raise
+            except Exception as e:
+                if attempt == 3:
+                    raise
+                print(f"텔레그램 연결 재시도 ({e})")
+                time.sleep(2 ** attempt)
 
     def ready(self):
         if not self.token:
@@ -420,7 +430,10 @@ class Telegram:
         if not self.token:
             print("----- (미리보기, 전송 안 함) -----\n" + text)
             return
-        self.call("sendMessage", {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": "true"})
+        try:
+            self.call("sendMessage", {"chat_id": self.chat_id, "text": text, "disable_web_page_preview": "true"})
+        except Exception as e:  # 알림 한 건이 실패해도 매매 점검은 계속합니다.
+            print("텔레그램 전송 실패:", e, "\n" + text[:200])
 
 
 # ---------------------------------------------------------------- 하루 한도
@@ -540,7 +553,7 @@ class Trader:
     def on(self):
         return self.mode != "off"
 
-    def request(self, method, path, params=None, body=None):
+    def request(self, method, path, params=None, body=None, retried=False):
         query = ("?" + urllib.parse.urlencode(params)) if params else ""
         data = json.dumps(body) if body is not None else ""
         ts = str(int(time.time() * 1000))
@@ -557,6 +570,11 @@ class Trader:
                 res = json.load(r)
         except urllib.error.HTTPError as e:
             res = json.loads(e.read() or b"{}")
+        except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
+            if method == "GET" and not retried:  # 조회는 한 번 더 시도 (주문은 중복 위험이 있어 다시 보내지 않음)
+                time.sleep(2)
+                return self.request(method, path, params, body, retried=True)
+            raise RuntimeError(f"거래소 연결 오류: {e}")
         if res.get("code") != "00000":
             raise RuntimeError(f"{res.get('code')} {res.get('msg')}")
         return res.get("data")
