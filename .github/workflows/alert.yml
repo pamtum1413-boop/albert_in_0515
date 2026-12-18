@@ -9,6 +9,10 @@ on:
         description: "시장 방향 요약을 지금 바로 보내기"
         type: boolean
         default: true
+      test_order:
+        description: "주문 연결 테스트 (BTC 최소 수량 진입 후 바로 청산)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -33,6 +37,10 @@ jobs:
           BITGET_API_KEY: ${{ secrets.BITGET_API_KEY }}
           BITGET_API_SECRET: ${{ secrets.BITGET_API_SECRET }}
           BITGET_PASSPHRASE: ${{ secrets.BITGET_PASSPHRASE }}
+          BITGET_LIVE_API_KEY: ${{ secrets.BITGET_LIVE_API_KEY }}
+          BITGET_LIVE_API_SECRET: ${{ secrets.BITGET_LIVE_API_SECRET }}
+          BITGET_LIVE_PASSPHRASE: ${{ secrets.BITGET_LIVE_PASSPHRASE }}
+          TEST_ORDER: ${{ github.event_name == 'workflow_dispatch' && inputs.test_order && '1' || '0' }}
           FORCE_SUMMARY: ${{ github.event_name == 'workflow_dispatch' && inputs.summary && '1' || '0' }}
         run: python bot/main.py
       - name: 상태 저장
